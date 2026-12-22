@@ -7,6 +7,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import { BinanceAdapter, NewsAdapter } from './adapters';
 import { Trade, OrderBook, Ticker, ClientMessage, ServerMessage } from './types';
+import { SubscriptionRegistry, isSupportedSymbol } from './subscriptions';
 
 dotenv.config();
 
@@ -31,11 +32,8 @@ let binanceAdapter: BinanceAdapter | null = null;
 // News adapter singleton
 const newsAdapter = new NewsAdapter();
 
-// Track what each client is subscribed to so we can clean up properly
-const clientSubscriptions: Map<WebSocket, Set<string>> = new Map();
-
-// Track which symbols have at least one subscriber (for cleanup)
-const subscribedSymbols: Set<string> = new Set();
+// Track what each client is subscribed to so upstream streams are released when unused
+const registry = new SubscriptionRegistry<WebSocket>();
 
 console.log('\nTapeFlow Server Starting...');
 console.log('Data Source: Binance WebSocket (public API)');
@@ -46,12 +44,15 @@ console.log('Supported: USDT perpetual pairs only\n');
  * 
  * We don't connect until the first client subscribes. This avoids
  * wasting bandwidth if the server is running but no one's using it.
+ *
+ * Handlers are wired before connecting and the adapter retries failed connects
+ * on its own, so callers can subscribe straight away: symbols added before the
+ * socket opens are subscribed when it does.
  */
-async function initBinanceAdapter(): Promise<BinanceAdapter> {
+function getBinanceAdapter(): BinanceAdapter {
   if (binanceAdapter) return binanceAdapter;
   
   binanceAdapter = new BinanceAdapter({});
-  await binanceAdapter.connect();
   
   // Wire up event handlers to broadcast data to subscribed clients
   binanceAdapter.onTrade((trade: Trade) => {
@@ -86,6 +87,10 @@ async function initBinanceAdapter(): Promise<BinanceAdapter> {
     console.log('[Binance] Disconnected - will attempt reconnect');
   });
   
+  binanceAdapter.connect().catch((error: Error) => {
+    console.error('[Binance] Connect failed, retrying:', error.message);
+  });
+  
   return binanceAdapter;
 }
 
@@ -93,11 +98,11 @@ async function initBinanceAdapter(): Promise<BinanceAdapter> {
  * Send a message to all clients subscribed to a particular symbol
  */
 function broadcastToSubscribers(symbol: string, message: ServerMessage): void {
-  const upperSymbol = symbol.toUpperCase();
+  const payload = JSON.stringify(message);
   
-  for (const [client, subscriptions] of clientSubscriptions) {
-    if (subscriptions.has(upperSymbol) && client.readyState === WebSocket.OPEN) {
-      client.send(JSON.stringify(message));
+  for (const client of registry.subscribersOf(symbol.toUpperCase())) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(payload);
     }
   }
 }
@@ -105,7 +110,7 @@ function broadcastToSubscribers(symbol: string, message: ServerMessage): void {
 // Handle new client connections
 wss.on('connection', (ws: WebSocket) => {
   console.log('Client connected');
-  clientSubscriptions.set(ws, new Set());
+  registry.addClient(ws);
   
   // Let the client know we're ready
   ws.send(JSON.stringify({
@@ -145,14 +150,10 @@ wss.on('connection', (ws: WebSocket) => {
   
   ws.on('close', () => {
     console.log('Client disconnected');
-    // Clean up: unsubscribe from any symbols this client was watching
-    const subscriptions = clientSubscriptions.get(ws);
-    if (subscriptions) {
-      for (const symbol of subscriptions) {
-        cleanupSymbolSubscription(symbol);
-      }
+    // Release upstream streams that only this client was watching
+    for (const symbol of registry.removeClient(ws)) {
+      releaseSymbol(symbol);
     }
-    clientSubscriptions.delete(ws);
   });
   
   ws.on('error', (error) => {
@@ -173,7 +174,7 @@ async function handleSubscribe(ws: WebSocket, message: ClientMessage): Promise<v
     const upperSymbol = symbol.toUpperCase();
     
     // Reject non-USDT pairs early
-    if (!upperSymbol.endsWith('USDT')) {
+    if (!isSupportedSymbol(upperSymbol)) {
       ws.send(JSON.stringify({
         type: 'error',
         error: 'Invalid symbol. Only USDT pairs are supported (e.g., BTCUSDT, ETHUSDT).',
@@ -184,15 +185,18 @@ async function handleSubscribe(ws: WebSocket, message: ClientMessage): Promise<v
     }
     
     // Track this subscription for the client
-    const subscriptions = clientSubscriptions.get(ws);
-    if (subscriptions) {
-      subscriptions.add(upperSymbol);
+    if (!registry.subscribe(ws, upperSymbol)) {
+      ws.send(JSON.stringify({
+        type: 'error',
+        error: 'Too many symbols on one connection.',
+        symbol: upperSymbol,
+        timestamp: Date.now(),
+      }));
+      continue;
     }
     
     // Start streaming data from Binance
-    const adapter = await initBinanceAdapter();
-    await adapter.subscribe(upperSymbol, 'crypto');
-    subscribedSymbols.add(upperSymbol);
+    await getBinanceAdapter().subscribe(upperSymbol, 'crypto');
     
     // Confirm subscription to client
     ws.send(JSON.stringify({
@@ -216,15 +220,11 @@ async function handleUnsubscribe(ws: WebSocket, message: ClientMessage): Promise
   for (const symbol of symbols) {
     const upperSymbol = symbol.toUpperCase();
     
-    // Remove from this client's subscription list
-    const subscriptions = clientSubscriptions.get(ws);
-    if (subscriptions) {
-      subscriptions.delete(upperSymbol);
-    }
-    
     // If no clients are watching this symbol anymore, stop the Binance stream
-    cleanupSymbolSubscription(upperSymbol);
-    
+    if (registry.isSubscribed(ws, upperSymbol) && registry.unsubscribe(ws, upperSymbol)) {
+      releaseSymbol(upperSymbol);
+    }
+
     ws.send(JSON.stringify({
       type: 'unsubscribed',
       symbol: upperSymbol,
@@ -236,28 +236,10 @@ async function handleUnsubscribe(ws: WebSocket, message: ClientMessage): Promise
 }
 
 /**
- * Check if anyone is still watching a symbol, and if not, unsubscribe from Binance
- * 
- * This prevents us from keeping unnecessary streams open when all clients have
- * switched to different symbols.
+ * Stop the Binance stream for a symbol no client is watching any more
  */
-function cleanupSymbolSubscription(symbol: string): void {
-  const upperSymbol = symbol.toUpperCase();
-  
-  // See if any client is still subscribed
-  let hasSubscribers = false;
-  for (const [_, subscriptions] of clientSubscriptions) {
-    if (subscriptions.has(upperSymbol)) {
-      hasSubscribers = true;
-      break;
-    }
-  }
-  
-  // No one watching? Shut down the Binance stream for this symbol
-  if (!hasSubscribers && binanceAdapter) {
-    binanceAdapter.unsubscribe(upperSymbol);
-    subscribedSymbols.delete(upperSymbol);
-  }
+function releaseSymbol(symbol: string): void {
+  binanceAdapter?.unsubscribe(symbol);
 }
 
 /**
@@ -279,7 +261,7 @@ async function handleValidate(ws: WebSocket, message: ClientMessage): Promise<vo
   }
   
   // Quick check before hitting the API
-  if (!symbol.endsWith('USDT')) {
+  if (!isSupportedSymbol(symbol)) {
     ws.send(JSON.stringify({
       type: 'validation',
       data: {
@@ -294,7 +276,7 @@ async function handleValidate(ws: WebSocket, message: ClientMessage): Promise<vo
   }
   
   try {
-    const adapter = await initBinanceAdapter();
+    const adapter = getBinanceAdapter();
     const validation = await adapter.validateSymbol(symbol);
     ws.send(JSON.stringify({
       type: 'validation',
@@ -320,8 +302,8 @@ app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     dataSource: 'binance',
-    activeConnections: clientSubscriptions.size,
-    subscribedSymbols: Array.from(subscribedSymbols),
+    activeConnections: registry.clientCount,
+    subscribedSymbols: registry.watchedSymbols(),
   });
 });
 
@@ -497,7 +479,7 @@ newsAdapter.onNews((item) => {
   };
   
   // Broadcast to all connected clients
-  for (const [client, _] of clientSubscriptions) {
+  for (const client of registry.allClients()) {
     if (client.readyState === WebSocket.OPEN) {
       client.send(JSON.stringify(message));
     }
@@ -517,7 +499,7 @@ server.listen(PORT, () => {
 process.on('SIGINT', async () => {
   console.log('\nShutting down...');
   
-  for (const [client, _] of clientSubscriptions) {
+  for (const client of registry.allClients()) {
     client.close();
   }
   

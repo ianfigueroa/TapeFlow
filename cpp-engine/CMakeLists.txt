@@ -37,4 +37,13 @@ if(HYPERION_BUILD_BENCHMARKS)
     endif()
 endif()
 
+enable_testing()
+add_executable(test_orderbook tests/test_orderbook.cpp)
+target_include_directories(test_orderbook PRIVATE ${CMAKE_SOURCE_DIR}/include)
+if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_orderbook PRIVATE Threads::Threads)
+endif()
+add_test(NAME orderbook COMMAND test_orderbook)
+
 message(STATUS "Hyperion Engine configured for ${CMAKE_SYSTEM_NAME}")

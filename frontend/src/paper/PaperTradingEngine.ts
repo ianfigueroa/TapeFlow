@@ -29,6 +29,9 @@ export class PaperTradingEngine {
   private dailyLossStartDate: string = '';
   private dailyRealisedLoss: number = 0;
 
+  // Latest quote per symbol, used to size market orders for risk checks
+  private lastQuotes: Map<string, { bid: number; ask: number }> = new Map();
+
   constructor(initialBalance: number = INITIAL_BALANCE, config?: Partial<PaperTradingConfig>) {
     this.config = { ...DEFAULT_PAPER_TRADING_CONFIG, ...config };
     this.dailyLossStartDate = this.getTodayKey();
@@ -84,6 +87,20 @@ export class PaperTradingEngine {
     }
 
     const orderNotional = quantity * estimatedPrice;
+    const existingPosition = this.positions.get(symbol.toUpperCase());
+    const currentPosition = existingPosition && existingPosition.side !== 'flat' ? existingPosition : null;
+
+    // Reducing a position is always allowed, so traders can get out even when limits are hit.
+    // Only a pure reduction counts: an order that flips the position is checked like any other.
+    const isReduction = currentPosition !== null &&
+      ((currentPosition.side === 'long' && side === 'sell') || (currentPosition.side === 'short' && side === 'buy'));
+    if (isReduction && quantity <= currentPosition.quantity) {
+      return { allowed: true };
+    }
+
+    if (!(estimatedPrice > 0)) {
+      return { allowed: false, reason: 'No market price yet to size this order' };
+    }
 
     // Check max order size
     if (orderNotional > this.config.maxOrderSize) {
@@ -110,10 +127,8 @@ export class PaperTradingEngine {
     const openPositionCount = Array.from(this.positions.values()).filter(
       p => p.side !== 'flat'
     ).length;
-    const existingPosition = this.positions.get(symbol.toUpperCase());
-    const isNewPosition = !existingPosition || existingPosition.side === 'flat';
-    
-    if (isNewPosition && openPositionCount >= this.config.maxOpenPositions) {
+
+    if (!currentPosition && openPositionCount >= this.config.maxOpenPositions) {
       return {
         allowed: false,
         reason: `Max open positions reached (${openPositionCount} / ${this.config.maxOpenPositions})`,
@@ -121,20 +136,15 @@ export class PaperTradingEngine {
     }
 
     // Check position size limit (including existing position)
-    const currentPosition = existingPosition?.side !== 'flat' ? existingPosition : null;
     let newPositionNotional = orderNotional;
-    
+
     if (currentPosition) {
-      const currentNotional = currentPosition.quantity * currentPosition.currentPrice;
-      if (
-        (currentPosition.side === 'long' && side === 'buy') ||
-        (currentPosition.side === 'short' && side === 'sell')
-      ) {
-        // Adding to position
-        newPositionNotional = currentNotional + orderNotional;
+      if (isReduction) {
+        // Flipping: the new position is whatever is left after closing the current one
+        newPositionNotional = (quantity - currentPosition.quantity) * estimatedPrice;
       } else {
-        // Reducing position - always allowed
-        return { allowed: true };
+        // Adding to position
+        newPositionNotional = currentPosition.quantity * currentPosition.currentPrice + orderNotional;
       }
     }
 
@@ -192,9 +202,10 @@ export class PaperTradingEngine {
   ): PaperOrder | null {
     // Check risk limits (unless explicitly skipped)
     if (!options?.skipRiskCheck) {
-      const estimatedPrice = price || 0; // For market orders, price will be determined at fill
-      // Use a reasonable estimate if no price provided (will be checked again at fill time)
-      const riskCheck = this.checkRiskLimits(symbol, side, quantity, estimatedPrice || 50000);
+      // Market orders fill at the touch, so size them with the side of the quote they will take
+      const quote = this.lastQuotes.get(symbol.toUpperCase());
+      const estimatedPrice = price || (side === 'buy' ? quote?.ask : quote?.bid) || 0;
+      const riskCheck = this.checkRiskLimits(symbol, side, quantity, estimatedPrice);
       if (!riskCheck.allowed) {
         console.warn(`[PaperTrading] Order rejected: ${riskCheck.reason}`);
         // Return null to indicate order was rejected
@@ -274,6 +285,7 @@ export class PaperTradingEngine {
   processMarketData(symbol: string, bestBid: number, bestAsk: number): void {
     const upperSymbol = symbol.toUpperCase();
     const midPrice = (bestBid + bestAsk) / 2;
+    this.lastQuotes.set(upperSymbol, { bid: bestBid, ask: bestAsk });
 
     for (const order of this.orders.values()) {
       if (order.symbol !== upperSymbol) continue;

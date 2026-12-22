@@ -20,7 +20,7 @@ export abstract class BaseAdapter implements MarketDataAdapter {
   // Reconnection handling
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts: number = 0;
-  private maxReconnectAttempts: number = 10;
+  private maxReconnectDelay: number = 30000;
   private reconnectDelay: number = 1000; // Base delay in ms
 
   // These must be implemented by subclasses
@@ -86,27 +86,23 @@ export abstract class BaseAdapter implements MarketDataAdapter {
   /**
    * Attempt to reconnect with exponential backoff
    * 
-   * Delay doubles each attempt: 1s -> 2s -> 4s -> 8s -> 16s...
-   * Gives up after 10 attempts to avoid infinite loops.
+   * Delay doubles each attempt (1s -> 2s -> 4s ...) up to 30s, and it never gives up:
+   * a market data feed that stays down until a restart is worse than a slow retry.
+   * connect() is responsible for restoring existing subscriptions.
    */
   protected attemptReconnect(): void {
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      console.error(`[${this.name}] Max reconnect attempts reached`);
-      return;
-    }
+    // A failed attempt can report through both the connect() rejection and the close event
+    if (this.reconnectTimer) return;
 
-    const delay = this.reconnectDelay * Math.pow(2, this.reconnectAttempts);
+    const delay = Math.min(this.reconnectDelay * Math.pow(2, this.reconnectAttempts), this.maxReconnectDelay);
     this.reconnectAttempts++;
 
     console.log(`[${this.name}] Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts})`);
 
     this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
       try {
         await this.connect();
-        // Re-subscribe to everything we were watching before
-        for (const symbol of this.subscriptions) {
-          await this.subscribe(symbol, 'crypto');
-        }
       } catch (error) {
         console.error(`[${this.name}] Reconnect failed:`, error);
         this.attemptReconnect();

@@ -87,6 +87,14 @@ export const usePaperTradingStore = create<PaperTradingState>((set, get) => {
     });
   };
 
+  // Feed the engine the current book so it can size and fill orders without waiting for a trade
+  const syncQuote = (symbol: string) => {
+    const orderBook = getCurrentOrderBook(symbol);
+    if (orderBook && orderBook.bids.length > 0 && orderBook.asks.length > 0) {
+      engine.processMarketData(symbol, orderBook.bids[0].price, orderBook.asks[0].price);
+    }
+  };
+
   // Initial subscription setup
   setupTradeSubscription();
 
@@ -127,13 +135,11 @@ export const usePaperTradingStore = create<PaperTradingState>((set, get) => {
       const state = get();
       if (!state.enabled) return null;
 
+      syncQuote(symbol);
       const order = engine.placeOrder(symbol, side, type, quantity, price);
 
       // Immediately try to fill if we have market data
-      const orderBook = getCurrentOrderBook(symbol);
-      if (orderBook && orderBook.bids.length > 0 && orderBook.asks.length > 0) {
-        engine.processMarketData(symbol, orderBook.bids[0].price, orderBook.asks[0].price);
-      }
+      syncQuote(symbol);
 
       state.refreshState();
       return order;
@@ -151,11 +157,7 @@ export const usePaperTradingStore = create<PaperTradingState>((set, get) => {
 
       const closeSide: OrderSide = position.side === 'long' ? 'sell' : 'buy';
       engine.placeOrder(symbol, closeSide, 'market', position.quantity);
-
-      const orderBook = getCurrentOrderBook(symbol);
-      if (orderBook && orderBook.bids.length > 0 && orderBook.asks.length > 0) {
-        engine.processMarketData(symbol, orderBook.bids[0].price, orderBook.asks[0].price);
-      }
+      syncQuote(symbol);
 
       get().refreshState();
     },

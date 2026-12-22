@@ -25,6 +25,8 @@ export class BinanceAdapter extends BaseAdapter {
   private streamId: number = 1;  // Binance uses IDs to match sub/unsub responses
   private subscribedStreams: Set<string> = new Set();
   private subscribedLiquidationStreams: Set<string> = new Set();
+  private closingIntentionally = false;
+  private futuresReconnectTimer: NodeJS.Timeout | null = null;
 
   constructor(config: BinanceConfig = {}) {
     super();
@@ -54,48 +56,74 @@ export class BinanceAdapter extends BaseAdapter {
    * Open WebSocket connection to Binance
    * 
    * We connect to the combined stream endpoint and wait for the socket to open.
-   * Individual symbol subscriptions are sent after the connection is established.
+   * On open, every symbol already in `subscriptions` is subscribed again, so the
+   * same path serves the first connect and every reconnect.
    */
   async connect(): Promise<void> {
     console.log('[Binance] Connecting...');
-    
+    this.closingIntentionally = false;
+
     return new Promise((resolve, reject) => {
-      // Connect to spot/main WebSocket
-      this.ws = new WebSocket(this.wsBaseUrl);
-      
-      this.ws.on('open', () => {
+      const ws = new WebSocket(this.wsBaseUrl);
+      this.ws = ws;
+
+      // Don't hang forever if connection fails
+      const timeout = setTimeout(() => {
+        if (ws.readyState !== WebSocket.OPEN) {
+          reject(new Error('Connection timeout'));
+          ws.terminate();
+        }
+      }, 10000);
+
+      ws.on('open', () => {
+        clearTimeout(timeout);
         console.log('[Binance] Spot WebSocket opened');
+        this.resubscribeSpotStreams();
         this.connectFuturesWebSocket(); // Also connect to futures for liquidations
         this.emitConnect();
         resolve();
       });
 
-      this.ws.on('message', (data: Buffer) => {
+      ws.on('message', (data: Buffer) => {
         this.handleMessage(data.toString());
       });
 
-      this.ws.on('error', (error: Error) => {
+      ws.on('error', (error: Error) => {
         console.error('[Binance] WebSocket error:', error);
         this.emitError(error);
         reject(error);
       });
 
-      this.ws.on('close', () => {
+      ws.on('close', () => {
+        clearTimeout(timeout);
+        // disconnect() already detached this socket and emitted the disconnect
+        if (this.ws !== ws) return;
         console.log('[Binance] WebSocket closed');
         this.emitDisconnect();
-        // Try to reconnect if we didn't intentionally disconnect
-        if (this.connected) {
+        if (!this.closingIntentionally) {
           this.attemptReconnect();
         }
       });
-
-      // Don't hang forever if connection fails
-      setTimeout(() => {
-        if (!this.connected) {
-          reject(new Error('Connection timeout'));
-        }
-      }, 10000);
     });
+  }
+
+  private resubscribeSpotStreams(): void {
+    if (this.subscriptions.size === 0) return;
+    const streams = Array.from(this.subscriptions).flatMap((symbol) => this.spotStreams(symbol.toLowerCase()));
+    this.ws!.send(JSON.stringify({
+      method: 'SUBSCRIBE',
+      params: streams,
+      id: this.streamId++,
+    }));
+    this.subscribedStreams = new Set(streams);
+  }
+
+  private spotStreams(lowerSymbol: string): string[] {
+    return [
+      `${lowerSymbol}@trade`,
+      `${lowerSymbol}@depth20@100ms`,
+      `${lowerSymbol}@ticker`,
+    ];
   }
 
   /**
@@ -103,15 +131,23 @@ export class BinanceAdapter extends BaseAdapter {
    */
   private connectFuturesWebSocket(): void {
     console.log('[Binance] Connecting to Futures WebSocket for liquidations...');
-    
-    this.futuresWs = new WebSocket(this.futuresWsBaseUrl);
-    
-    this.futuresWs.on('open', () => {
+
+    if (this.futuresReconnectTimer) {
+      clearTimeout(this.futuresReconnectTimer);
+      this.futuresReconnectTimer = null;
+    }
+    // Replace any previous futures socket so reconnects never stack duplicate liquidation feeds
+    const previous = this.futuresWs;
+    const fws = new WebSocket(this.futuresWsBaseUrl);
+    this.futuresWs = fws;
+    previous?.close();
+
+    fws.on('open', () => {
       console.log('[Binance] Futures WebSocket opened');
       // Re-subscribe to any existing liquidation streams
       if (this.subscribedLiquidationStreams.size > 0) {
         const streams = Array.from(this.subscribedLiquidationStreams);
-        this.futuresWs!.send(JSON.stringify({
+        fws.send(JSON.stringify({
           method: 'SUBSCRIBE',
           params: streams,
           id: this.streamId++,
@@ -119,20 +155,19 @@ export class BinanceAdapter extends BaseAdapter {
       }
     });
 
-    this.futuresWs.on('message', (data: Buffer) => {
+    fws.on('message', (data: Buffer) => {
       this.handleFuturesMessage(data.toString());
     });
 
-    this.futuresWs.on('error', (error: Error) => {
+    fws.on('error', (error: Error) => {
       console.error('[Binance] Futures WebSocket error:', error);
     });
 
-    this.futuresWs.on('close', () => {
+    fws.on('close', () => {
+      // Ignore sockets that were replaced or closed on purpose
+      if (this.futuresWs !== fws || this.closingIntentionally) return;
       console.log('[Binance] Futures WebSocket closed');
-      // Attempt reconnect after a delay
-      if (this.connected) {
-        setTimeout(() => this.connectFuturesWebSocket(), 5000);
-      }
+      this.futuresReconnectTimer = setTimeout(() => this.connectFuturesWebSocket(), 5000);
     });
   }
 
@@ -383,9 +418,14 @@ export class BinanceAdapter extends BaseAdapter {
    */
   async disconnect(): Promise<void> {
     console.log('[Binance] Disconnecting...');
-    
+
+    this.closingIntentionally = true;
     this.clearReconnectTimer();
-    
+    if (this.futuresReconnectTimer) {
+      clearTimeout(this.futuresReconnectTimer);
+      this.futuresReconnectTimer = null;
+    }
+
     if (this.ws) {
       this.ws.close();
       this.ws = null;

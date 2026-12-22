@@ -1,7 +1,6 @@
 // Limit Order Book with price-time priority matching
 
 #pragma once
-
 #include "order.hpp"
 #include <map>
 #include <list>
@@ -85,32 +84,40 @@ namespace hyperion
             return true;
         }
 
-        // Market data getters
+        // Market data getters. All of them lock: the telemetry thread reads while the simulator writes.
         double getBestBid() const
         {
-            return bids_.empty() ? 0.0 : bids_.rbegin()->first;
+            std::lock_guard<std::mutex> lock(bookMutex_);
+            return bestBid();
         }
 
         double getBestAsk() const
         {
-            return asks_.empty() ? 0.0 : asks_.begin()->first;
+            std::lock_guard<std::mutex> lock(bookMutex_);
+            return bestAsk();
         }
 
         double getSpread() const
         {
-            double bid = getBestBid();
-            double ask = getBestAsk();
+            std::lock_guard<std::mutex> lock(bookMutex_);
+            double bid = bestBid();
+            double ask = bestAsk();
             return (bid > 0 && ask > 0) ? ask - bid : 0.0;
         }
 
         double getMidPrice() const
         {
-            double bid = getBestBid();
-            double ask = getBestAsk();
+            std::lock_guard<std::mutex> lock(bookMutex_);
+            double bid = bestBid();
+            double ask = bestAsk();
             return (bid > 0 && ask > 0) ? (bid + ask) / 2.0 : lastPrice_;
         }
 
-        double getLastPrice() const { return lastPrice_; }
+        double getLastPrice() const
+        {
+            std::lock_guard<std::mutex> lock(bookMutex_);
+            return lastPrice_;
+        }
 
         // Get top N levels for each side
         std::vector<std::pair<double, double>> getTopBids(size_t n) const
@@ -119,7 +126,7 @@ namespace hyperion
             std::vector<std::pair<double, double>> result;
             result.reserve(n);
             size_t count = 0;
-            for (auto it = bids_.rbegin(); it != bids_.rend() && count < n; ++it, ++count)
+            for (auto it = bids_.begin(); it != bids_.end() && count < n; ++it, ++count)
             {
                 double totalQty = 0.0;
                 for (const auto &order : it->second)
@@ -150,10 +157,26 @@ namespace hyperion
         }
 
         // Stats
-        size_t getBidLevels() const { return bids_.size(); }
-        size_t getAskLevels() const { return asks_.size(); }
-        uint64_t getTradeCount() const { return tradeCount_; }
-        uint64_t getOrderCount() const { return nextOrderId_ - 1; }
+        size_t getBidLevels() const
+        {
+            std::lock_guard<std::mutex> lock(bookMutex_);
+            return bids_.size();
+        }
+        size_t getAskLevels() const
+        {
+            std::lock_guard<std::mutex> lock(bookMutex_);
+            return asks_.size();
+        }
+        uint64_t getTradeCount() const
+        {
+            std::lock_guard<std::mutex> lock(bookMutex_);
+            return tradeCount_;
+        }
+        uint64_t getOrderCount() const
+        {
+            std::lock_guard<std::mutex> lock(bookMutex_);
+            return nextOrderId_ - 1;
+        }
 
         // Set callback for trade notifications
         void setTradeCallback(TradeCallback cb) { tradeCallback_ = std::move(cb); }
@@ -161,6 +184,7 @@ namespace hyperion
         // Clear the book
         void clear()
         {
+            std::lock_guard<std::mutex> lock(bookMutex_);
             bids_.clear();
             asks_.clear();
             orderIndex_.clear();
@@ -186,6 +210,10 @@ namespace hyperion
         mutable std::mutex bookMutex_; // Protects concurrent access
         double lastPrice_;
         TradeCallback tradeCallback_;
+
+        // Callers must hold bookMutex_
+        double bestBid() const { return bids_.empty() ? 0.0 : bids_.begin()->first; }
+        double bestAsk() const { return asks_.empty() ? 0.0 : asks_.begin()->first; }
 
         void match(Order &incomingOrder)
         {
@@ -300,4 +328,4 @@ namespace hyperion
         }
     };
 
-} // namespace hyperion
+}
